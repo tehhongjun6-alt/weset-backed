@@ -378,6 +378,73 @@ app.get("/workouts", verifySupabaseSession, async (req, res) => {
         });
     }
 });
+
+// Without ?exercise: the list of exercises you have logged.
+// With ?exercise=Bench Press: one point per day for the progress chart.
+app.get("/workouts/progress", verifySupabaseSession, async (req, res) => {
+    const exercise = req.query.exercise;
+
+    if (exercise === undefined) {
+        try {
+            const result = await pool.query(
+                `SELECT
+                    MIN(exercise_name) AS exercise_name,
+                    COUNT(DISTINCT workout_date)::int AS sessions,
+                    MAX(workout_date) AS last_date
+                 FROM workouts
+                 WHERE user_id = $1
+                 GROUP BY LOWER(TRIM(exercise_name))
+                 ORDER BY MAX(workout_date) DESC, MIN(exercise_name)`,
+                [req.user.userId]
+            );
+
+            return res.json({ exercises: result.rows });
+        } catch (error) {
+            console.error("GET /workouts/progress failed:", error.message);
+
+            return res.status(500).json({
+                error: "Unable to load your exercises",
+            });
+        }
+    }
+
+    if (typeof exercise !== "string" || !exercise.trim()) {
+        return res.status(400).json({
+            error: "Choose an exercise",
+        });
+    }
+
+    try {
+        // Several entries of the same exercise on one day become one point.
+        // Names are matched without caring about case or extra spaces.
+        const result = await pool.query(
+            `SELECT
+                workout_date AS date,
+                MAX(weight)::float8 AS max_weight,
+                SUM(sets * reps * weight)::float8 AS volume,
+                SUM(sets)::int AS total_sets,
+                SUM(sets * reps)::int AS total_reps
+             FROM workouts
+             WHERE user_id = $1
+               AND LOWER(TRIM(exercise_name)) = LOWER(TRIM($2))
+             GROUP BY workout_date
+             ORDER BY workout_date ASC`,
+            [req.user.userId, exercise]
+        );
+
+        res.json({
+            exercise: exercise.trim(),
+            points: result.rows,
+        });
+    } catch (error) {
+        console.error("GET /workouts/progress failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to load progress",
+        });
+    }
+});
+
 app.patch("/workouts/:id", verifySupabaseSession, async (req, res) => {
     const id = parsePositiveInteger(req.params.id);
 

@@ -170,6 +170,97 @@ describe("workout CRUD and ownership", () => {
     });
 });
 
+describe("workout progress", () => {
+    test("requires authentication", async () => {
+        const response = await request(app).get("/workouts/progress");
+
+        expect(response.status).toBe(401);
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("lists the exercises the user has logged", async () => {
+        const exercises = [
+            {
+                exercise_name: "Bench Press",
+                sessions: 3,
+                last_date: "2026-12-10",
+            },
+        ];
+        mockQuery.mockResolvedValueOnce({ rows: exercises });
+
+        const response = await authenticated(
+            request(app).get("/workouts/progress")
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({ exercises });
+        expect(mockQuery.mock.calls[0][1]).toEqual([USER_ID]);
+    });
+
+    test("returns one point per day for an exercise", async () => {
+        const points = [
+            {
+                date: "2026-12-01",
+                max_weight: 60,
+                volume: 1800,
+                total_sets: 3,
+                total_reps: 30,
+            },
+            {
+                date: "2026-12-05",
+                max_weight: 65,
+                volume: 2080,
+                total_sets: 4,
+                total_reps: 32,
+            },
+        ];
+        mockQuery.mockResolvedValueOnce({ rows: points });
+
+        const response = await authenticated(
+            request(app)
+                .get("/workouts/progress")
+                .query({ exercise: "  Bench Press " })
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({
+            exercise: "Bench Press",
+            points,
+        });
+        // Only the signed-in user's workouts are read.
+        expect(mockQuery.mock.calls[0][1]).toEqual([
+            USER_ID,
+            "  Bench Press ",
+        ]);
+        expect(mockQuery.mock.calls[0][0]).toContain("user_id = $1");
+    });
+
+    test("rejects an empty exercise name", async () => {
+        const response = await authenticated(
+            request(app).get("/workouts/progress").query({ exercise: "  " })
+        );
+
+        expect(response.status).toBe(400);
+        expect(response.body.error).toBe("Choose an exercise");
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("returns 500 when the database fails", async () => {
+        mockQuery.mockRejectedValueOnce(new Error("db down"));
+        jest.spyOn(console, "error").mockImplementation(() => {});
+
+        const response = await authenticated(
+            request(app)
+                .get("/workouts/progress")
+                .query({ exercise: "Squat" })
+        );
+
+        expect(response.status).toBe(500);
+        expect(response.body.error).toBe("Unable to load progress");
+        console.error.mockRestore();
+    });
+});
+
 describe("posts", () => {
     test("creates a post for the signed-in user", async () => {
         const post = {
