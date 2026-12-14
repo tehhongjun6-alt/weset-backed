@@ -7,7 +7,7 @@ This repository contains the Express API. The React frontend is maintained in a 
 ## Live Application
 
 - Frontend: [https://weset.vercel.app](https://weset.vercel.app)
-- Backend API: [https://gym-backed-production.up.railway.app](https://gym-backed-production.up.railway.app)
+- Backend API: [https://weset-backend.onrender.com](https://weset-backend.onrender.com)
 - Frontend repository: [https://github.com/tehhongjun6-alt/gym-tracker-frontend](https://github.com/tehhongjun6-alt/gym-tracker-frontend)
 
 ## Technology Stack
@@ -18,7 +18,7 @@ This repository contains the Express API. The React frontend is maintained in a 
 - Supabase Authentication
 - Supabase Storage
 - `pg` for database queries
-- Railway for backend deployment
+- Render for backend deployment
 
 ## Core Backend Features
 
@@ -270,14 +270,14 @@ This prevents a browser from claiming another user's ID to access or change thei
 
 The response includes `source`, which is `ai`, `template`, or `empty`, so the frontend can tell the user when the AI was unavailable. The route is rate limited to 5 requests per minute per user.
 
-## Deployment on Railway
+## Deployment on Render
 
-1. Connect Railway to this GitHub repository.
-2. Set the start command to `npm start` if Railway does not detect it automatically.
+1. Create a Render Web Service connected to this GitHub repository (build `npm install`, start `npm start`).
+2. Use the Supabase **Session pooler** connection string for `DATABASE_URL`. The direct `db.<ref>.supabase.co` host is IPv6-only and Render cannot reach it.
 3. Add every backend environment variable listed above, including `GROQ_API_KEY`.
-4. Deploy and open the Railway domain.
+4. Deploy and open the Render domain.
 5. Confirm that `GET /` returns the health-check JSON.
-6. Set the frontend `VITE_API_URL` to the Railway domain and redeploy the frontend.
+6. Set the frontend `VITE_API_URL` to the Render domain and redeploy the frontend.
 
 ## Error Handling
 
