@@ -2,6 +2,9 @@ require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
+const { rateLimit } = require("express-rate-limit");
+
+const aiReview = require("./aiReview");
 
 const { pool } = require("./db");
 const {
@@ -2629,6 +2632,96 @@ app.post("/routines/:id/log", verifySupabaseSession, async (req, res) => {
         });
     }
 });
+
+// AI weekly review (Mission 12 Chapter 10 + 11).
+// The server works out the facts, Groq only writes the words,
+// and a template is used when Groq fails.
+// 5 reviews a minute per user (Chapter 10 L26). It runs after login,
+// so it counts per user instead of per IP.
+const aiReviewLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => req.user.userId,
+    message: { error: "Too many reviews. Wait a minute." },
+});
+
+app.post(
+    "/ai/weekly-review",
+    verifySupabaseSession,
+    aiReviewLimiter,
+    async (req, res) => {
+        const days = Number(req.body?.days ?? 7);
+
+        if (!aiReview.ALLOWED_DAYS.includes(days)) {
+            return res.status(400).json({
+                error: "Days must be 7 or 14",
+            });
+        }
+
+        const today = aiReview.todayInMalaysia();
+        const from = aiReview.windowStart(today, days);
+
+        let facts;
+
+        try {
+            // ::text keeps the date as "YYYY-MM-DD" with no time zone shift.
+            const rowsResult = await pool.query(
+                `SELECT workout_date::text AS workout_date, body_part,
+                        exercise_name, sets, reps, weight
+                 FROM workouts
+                 WHERE user_id = $1
+                   AND workout_date BETWEEN $2 AND $3`,
+                [req.user.userId, from, today]
+            );
+
+            const bestResult = await pool.query(
+                `SELECT LOWER(TRIM(exercise_name)) AS exercise_key,
+                        MAX(weight) AS best_weight
+                 FROM workouts
+                 WHERE user_id = $1
+                   AND workout_date < $2
+                 GROUP BY LOWER(TRIM(exercise_name))`,
+                [req.user.userId, from]
+            );
+
+            facts = aiReview.buildFacts(rowsResult.rows, bestResult.rows, {
+                days,
+                today,
+            });
+        } catch (error) {
+            console.error("POST /ai/weekly-review failed:", error.message);
+
+            return res.status(500).json({
+                error: "Unable to load your workouts",
+            });
+        }
+
+        // Nothing to review, so do not spend a Groq request on it.
+        if (facts.sessions === 0) {
+            return res.json({
+                facts,
+                source: "empty",
+                review: null,
+            });
+        }
+
+        try {
+            const review = await aiReview.askGroq(facts);
+
+            return res.json({ facts, source: "ai", review });
+        } catch (error) {
+            console.error("AI review failed:", error.name, error.message);
+
+            return res.json({
+                facts,
+                source: "template",
+                review: aiReview.templateReview(facts),
+            });
+        }
+    }
+);
 
 const PORT = process.env.PORT || 3000;
 
