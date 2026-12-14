@@ -45,6 +45,19 @@ app.post("/auth/signup", async (req, res) => {
     }
 
     try {
+        // Check the name first, so a taken name never leaves behind
+        // a login account with no profile.
+        const taken = await pool.query(
+            "SELECT 1 FROM users WHERE LOWER(username) = LOWER($1)",
+            [username.trim()]
+        );
+
+        if (taken.rows.length > 0) {
+            return res.status(409).json({
+                error: "That username is already taken",
+            });
+        }
+
         const { data, error } = await supabase.auth.signUp({
             email: email.trim(),
             password,
@@ -82,6 +95,13 @@ app.post("/auth/signup", async (req, res) => {
             session: data.session,
         });
     } catch (error) {
+        // Two people signing up with the same name at the same moment.
+        if (error.code === "23505") {
+            return res.status(409).json({
+                error: "That username is already taken",
+            });
+        }
+
         console.error("POST /auth/signup failed:", error.message);
 
         res.status(500).json({
