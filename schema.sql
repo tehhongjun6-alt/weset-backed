@@ -1,9 +1,13 @@
 CREATE TABLE IF NOT EXISTS public.users (
     id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
     username TEXT NOT NULL UNIQUE,
+    bio TEXT NOT NULL DEFAULT '',
+    avatar_path TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT users_username_not_blank
-        CHECK (LENGTH(TRIM(username)) > 0)
+        CHECK (LENGTH(TRIM(username)) > 0),
+    CONSTRAINT users_bio_length
+        CHECK (LENGTH(bio) <= 160)
 );
 
 CREATE TABLE IF NOT EXISTS public.workouts (
@@ -54,6 +58,18 @@ CREATE TABLE IF NOT EXISTS public.friendships (
         CHECK (status IN ('pending', 'accepted'))
 );
 
+CREATE TABLE IF NOT EXISTS public.follows (
+    follower_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    following_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (follower_id, following_id),
+    CONSTRAINT follows_not_self
+        CHECK (follower_id <> following_id)
+);
+
+CREATE INDEX IF NOT EXISTS follows_following_idx
+    ON public.follows (following_id);
+
 CREATE INDEX IF NOT EXISTS workouts_user_date_idx
     ON public.workouts (user_id, workout_date DESC);
 
@@ -79,6 +95,7 @@ ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.workouts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.posts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.friendships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.follows ENABLE ROW LEVEL SECURITY;
 
 INSERT INTO storage.buckets (
     id,
@@ -108,5 +125,36 @@ FOR INSERT
 TO authenticated
 WITH CHECK (
     bucket_id = 'post-images'
+    AND (storage.foldername(name))[1] = auth.uid()::TEXT
+);
+-- 3. Avatar images: a public bucket, each user writes only to their own folder
+INSERT INTO storage.buckets (
+    id,
+    name,
+    public,
+    file_size_limit,
+    allowed_mime_types
+)
+VALUES (
+    'avatars',
+    'avatars',
+    TRUE,
+    1048576,
+    ARRAY['image/jpeg', 'image/png', 'image/webp']
+)
+ON CONFLICT (id) DO UPDATE SET
+    public = EXCLUDED.public,
+    file_size_limit = EXCLUDED.file_size_limit,
+    allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+DROP POLICY IF EXISTS "Authenticated users can upload their avatar"
+    ON storage.objects;
+
+CREATE POLICY "Authenticated users can upload their avatar"
+ON storage.objects
+FOR INSERT
+TO authenticated
+WITH CHECK (
+    bucket_id = 'avatars'
     AND (storage.foldername(name))[1] = auth.uid()::TEXT
 );

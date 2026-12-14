@@ -25,6 +25,7 @@ jest.mock("../supabaseClient", () => ({
 
 process.env.API_NINJAS_KEY = "test-ninjas-key";
 process.env.USDA_API_KEY = "test-usda-key";
+process.env.SUPABASE_URL = "https://test.supabase.co";
 process.env.DOTENV_CONFIG_QUIET = "true";
 
 const app = require("../index");
@@ -216,7 +217,10 @@ describe("posts", () => {
 
         expect(response.status).toBe(200);
         expect(response.body).toEqual({
-            posts,
+            posts: posts.map((post) => ({
+                ...post,
+                author_avatar_url: null,
+            })),
             has_more: false,
             next_cursor: null,
         });
@@ -351,6 +355,213 @@ describe("posts", () => {
         expect(response.status).toBe(404);
         expect(response.body).toEqual({ error: "Post not found" });
         expect(mockStorageFrom).not.toHaveBeenCalled();
+    });
+});
+
+describe("profiles", () => {
+    const savedUser = {
+        id: USER_ID,
+        username: "new_name",
+        bio: "Lifting every morning",
+        avatar_path: null,
+        created_at: "2026-10-01T00:00:00.000Z",
+    };
+
+    test("returns bio and avatar URL from whoami", async () => {
+        mockQuery.mockResolvedValueOnce({
+            rows: [{ ...savedUser, avatar_path: `${USER_ID}/a.png` }],
+        });
+
+        const response = await authenticated(request(app).get("/whoami"));
+
+        expect(response.status).toBe(200);
+        expect(response.body.bio).toBe("Lifting every morning");
+        expect(response.body.avatar_url).toBe(
+            `https://test.supabase.co/storage/v1/object/public/avatars/${USER_ID}/a.png`
+        );
+    });
+
+    test("updates only the fields that were sent", async () => {
+        mockQuery
+            .mockResolvedValueOnce({ rows: [{ avatar_path: null }] })
+            .mockResolvedValueOnce({ rows: [savedUser] });
+
+        const response = await authenticated(
+            request(app).patch("/me")
+        ).send({ username: " new_name ", bio: " Lifting every morning " });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({
+            id: USER_ID,
+            username: "new_name",
+            bio: "Lifting every morning",
+            avatar_url: null,
+            created_at: savedUser.created_at,
+        });
+
+        const [sql, values] = mockQuery.mock.calls[1];
+        expect(sql).toContain("SET username = $1, bio = $2");
+        expect(sql).not.toContain("avatar_path =");
+        expect(values).toEqual(["new_name", "Lifting every morning", USER_ID]);
+    });
+
+    test("replaces the avatar and deletes the old file", async () => {
+        const mockRemove = jest.fn().mockResolvedValue({ error: null });
+        mockStorageFrom.mockReturnValue({ remove: mockRemove });
+        mockQuery
+            .mockResolvedValueOnce({
+                rows: [{ avatar_path: `${USER_ID}/old.png` }],
+            })
+            .mockResolvedValueOnce({
+                rows: [{ ...savedUser, avatar_path: `${USER_ID}/new.png` }],
+            });
+
+        const response = await authenticated(
+            request(app).patch("/me")
+        ).send({ avatar_path: `${USER_ID}/new.png` });
+
+        expect(response.status).toBe(200);
+        expect(response.body.avatar_url).toContain(`/avatars/${USER_ID}/new.png`);
+        expect(mockStorageFrom).toHaveBeenCalledWith("avatars");
+        expect(mockRemove).toHaveBeenCalledWith([`${USER_ID}/old.png`]);
+    });
+
+    test.each([
+        [{}, "Provide username, bio or avatar to update"],
+        [{ username: "ab" }, "Username must be 3 to 30 letters, numbers, _ or ."],
+        [{ username: "has space" }, "Username must be 3 to 30 letters, numbers, _ or ."],
+        [{ bio: "x".repeat(161) }, "Bio must be text of at most 160 characters"],
+        [{ avatar_path: `${OTHER_USER_ID}/a.png` }, "Invalid avatar image"],
+        [{ avatar_path: `${USER_ID}/../a.png` }, "Invalid avatar image"],
+    ])("rejects a bad profile edit %#", async (body, error) => {
+        const response = await authenticated(
+            request(app).patch("/me")
+        ).send(body);
+
+        expect(response.status).toBe(400);
+        expect(response.body).toEqual({ error });
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("returns 409 when the username is taken", async () => {
+        const duplicate = new Error("duplicate key");
+        duplicate.code = "23505";
+        mockQuery
+            .mockResolvedValueOnce({ rows: [{ avatar_path: null }] })
+            .mockRejectedValueOnce(duplicate);
+
+        const response = await authenticated(
+            request(app).patch("/me")
+        ).send({ username: "taken_name" });
+
+        expect(response.status).toBe(409);
+        expect(response.body).toEqual({
+            error: "That username is already taken",
+        });
+    });
+
+    test("returns another user's public profile", async () => {
+        mockQuery.mockResolvedValueOnce({
+            rows: [
+                {
+                    id: OTHER_USER_ID,
+                    username: "training_friend",
+                    bio: "",
+                    avatar_path: null,
+                    created_at: "2026-10-01T00:00:00.000Z",
+                    followers_count: 3,
+                    following_count: 1,
+                    is_following: true,
+                    follows_you: false,
+                    friendship_status: null,
+                },
+            ],
+        });
+
+        const response = await authenticated(
+            request(app).get(`/users/${OTHER_USER_ID}`)
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({
+            id: OTHER_USER_ID,
+            followers_count: 3,
+            is_following: true,
+            friendship_status: "none",
+            avatar_url: null,
+            is_me: false,
+        });
+        expect(response.body).not.toHaveProperty("avatar_path");
+        expect(mockQuery.mock.calls[0][1]).toEqual([OTHER_USER_ID, USER_ID]);
+    });
+
+    test("returns 404 for an unknown user", async () => {
+        mockQuery.mockResolvedValueOnce({ rows: [] });
+
+        const response = await authenticated(
+            request(app).get(`/users/${OTHER_USER_ID}`)
+        );
+
+        expect(response.status).toBe(404);
+    });
+});
+
+describe("follows", () => {
+    test("follows another user", async () => {
+        mockQuery
+            .mockResolvedValueOnce({ rows: [] })
+            .mockResolvedValueOnce({ rows: [{ count: 4 }] });
+
+        const response = await authenticated(
+            request(app).post(`/users/${OTHER_USER_ID}/follow`)
+        );
+
+        expect(response.status).toBe(201);
+        expect(response.body).toEqual({
+            is_following: true,
+            followers_count: 4,
+        });
+        expect(mockQuery.mock.calls[0][1]).toEqual([USER_ID, OTHER_USER_ID]);
+    });
+
+    test("cannot follow yourself", async () => {
+        const response = await authenticated(
+            request(app).post(`/users/${USER_ID}/follow`)
+        );
+
+        expect(response.status).toBe(400);
+        expect(response.body).toEqual({
+            error: "You cannot follow yourself",
+        });
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("returns 404 when following a user that does not exist", async () => {
+        const missingUser = new Error("foreign key");
+        missingUser.code = "23503";
+        mockQuery.mockRejectedValueOnce(missingUser);
+
+        const response = await authenticated(
+            request(app).post(`/users/${OTHER_USER_ID}/follow`)
+        );
+
+        expect(response.status).toBe(404);
+    });
+
+    test("unfollows a user", async () => {
+        mockQuery
+            .mockResolvedValueOnce({ rows: [] })
+            .mockResolvedValueOnce({ rows: [{ count: 3 }] });
+
+        const response = await authenticated(
+            request(app).delete(`/users/${OTHER_USER_ID}/follow`)
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({
+            is_following: false,
+            followers_count: 3,
+        });
     });
 });
 

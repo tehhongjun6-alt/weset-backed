@@ -214,7 +214,9 @@ app.post(
 app.get("/whoami", verifySupabaseSession, async (req, res) => {
     try {
         const result = await pool.query(
-            "SELECT id, username, created_at FROM users WHERE id = $1",
+            `SELECT id, username, bio, avatar_path, created_at
+             FROM users
+             WHERE id = $1`,
             [req.user.userId]
         );
 
@@ -227,6 +229,8 @@ app.get("/whoami", verifySupabaseSession, async (req, res) => {
         res.json({
             id: result.rows[0].id,
             username: result.rows[0].username,
+            bio: result.rows[0].bio,
+            avatar_url: getAvatarUrl(result.rows[0].avatar_path),
             email: req.user.email,
             created_at: result.rows[0].created_at,
         });
@@ -238,6 +242,15 @@ app.get("/whoami", verifySupabaseSession, async (req, res) => {
         });
     }
 });
+
+// The avatars bucket is public, so the URL can be built without a request.
+function getAvatarUrl(avatarPath) {
+    if (!avatarPath) {
+        return null;
+    }
+
+    return `${process.env.SUPABASE_URL}/storage/v1/object/public/avatars/${avatarPath}`;
+}
 
 function parsePositiveInteger(value, max = 2147483647) {
     const id = Number(value);
@@ -746,7 +759,7 @@ app.get("/posts", verifySupabaseSession, async (req, res) => {
     try {
         // Ask for one extra row: if it comes back, there is another page.
         const result = await pool.query(
-            `SELECT posts.*, users.username AS author
+            `SELECT posts.*, users.username AS author, users.avatar_path AS author_avatar_path
        FROM posts
 
        JOIN users ON users.id = posts.author_id
@@ -777,7 +790,7 @@ app.get("/posts", verifySupabaseSession, async (req, res) => {
             )
           )
 
-       GROUP BY posts.id, users.username
+       GROUP BY posts.id, users.username, users.avatar_path
        ORDER BY posts.created_at DESC, posts.id DESC
        LIMIT $4`,
             [req.user.userId, author, cursor, limit + 1]
@@ -785,7 +798,12 @@ app.get("/posts", verifySupabaseSession, async (req, res) => {
 
         const hasMore = result.rows.length > limit;
         const pageRows = result.rows.slice(0, limit);
-        const posts = await addSignedImageUrls(pageRows);
+        const posts = (await addSignedImageUrls(pageRows)).map(
+            ({ author_avatar_path, ...post }) => ({
+                ...post,
+                author_avatar_url: getAvatarUrl(author_avatar_path),
+            })
+        );
 
         res.json({
             posts,
@@ -1001,6 +1019,288 @@ app.get("/users", verifySupabaseSession, async (req, res) => {
         console.error("GET /users failed:", error.message);
         res.status(500).json({
             error: "Unable to load users",
+        });
+    }
+});
+
+const USERNAME_RE = /^[A-Za-z0-9_.]{3,30}$/;
+const BIO_MAX_LENGTH = 160;
+
+app.patch("/me", verifySupabaseSession, async (req, res) => {
+    const { username, bio, avatar_path } = req.body || {};
+    const userId = req.user.userId;
+
+    if (
+        username === undefined &&
+        bio === undefined &&
+        avatar_path === undefined
+    ) {
+        return res.status(400).json({
+            error: "Provide username, bio or avatar to update",
+        });
+    }
+
+    if (
+        username !== undefined &&
+        (typeof username !== "string" || !USERNAME_RE.test(username.trim()))
+    ) {
+        return res.status(400).json({
+            error: "Username must be 3 to 30 letters, numbers, _ or .",
+        });
+    }
+
+    if (
+        bio !== undefined &&
+        (typeof bio !== "string" || bio.trim().length > BIO_MAX_LENGTH)
+    ) {
+        return res.status(400).json({
+            error: `Bio must be text of at most ${BIO_MAX_LENGTH} characters`,
+        });
+    }
+
+    // null removes the avatar; a string must be a file in your own folder.
+    if (
+        avatar_path !== undefined &&
+        avatar_path !== null &&
+        (typeof avatar_path !== "string" ||
+            !avatar_path.startsWith(`${userId}/`) ||
+            avatar_path.includes(".."))
+    ) {
+        return res.status(400).json({
+            error: "Invalid avatar image",
+        });
+    }
+
+    // Only the fields that were sent are updated.
+    const updates = [];
+    const values = [];
+
+    if (username !== undefined) {
+        values.push(username.trim());
+        updates.push(`username = $${values.length}`);
+    }
+
+    if (bio !== undefined) {
+        values.push(bio.trim());
+        updates.push(`bio = $${values.length}`);
+    }
+
+    if (avatar_path !== undefined) {
+        values.push(avatar_path);
+        updates.push(`avatar_path = $${values.length}`);
+    }
+
+    values.push(userId);
+
+    try {
+        const previous = await pool.query(
+            "SELECT avatar_path FROM users WHERE id = $1",
+            [userId]
+        );
+
+        if (previous.rows.length === 0) {
+            return res.status(404).json({
+                error: "User profile not found",
+            });
+        }
+
+        const result = await pool.query(
+            `UPDATE users
+             SET ${updates.join(", ")}
+             WHERE id = $${values.length}
+             RETURNING id, username, bio, avatar_path, created_at`,
+            values
+        );
+
+        const oldAvatarPath = previous.rows[0].avatar_path;
+
+        // Remove the old avatar file once the new one is saved.
+        if (
+            avatar_path !== undefined &&
+            oldAvatarPath &&
+            oldAvatarPath !== avatar_path
+        ) {
+            const { error: storageError } = await supabaseAdmin.storage
+                .from("avatars")
+                .remove([oldAvatarPath]);
+
+            if (storageError) {
+                console.error(
+                    "Unable to delete old avatar:",
+                    storageError.message
+                );
+            }
+        }
+
+        const user = result.rows[0];
+
+        res.json({
+            id: user.id,
+            username: user.username,
+            bio: user.bio,
+            avatar_url: getAvatarUrl(user.avatar_path),
+            created_at: user.created_at,
+        });
+    } catch (error) {
+        if (error.code === "23505") {
+            return res.status(409).json({
+                error: "That username is already taken",
+            });
+        }
+
+        console.error("PATCH /me failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to update your profile",
+        });
+    }
+});
+
+app.get("/users/:id", verifySupabaseSession, async (req, res) => {
+    const id = req.params.id;
+
+    if (!isUuid(id)) {
+        return res.status(400).json({
+            error: "Invalid user ID",
+        });
+    }
+
+    try {
+        const result = await pool.query(
+            `SELECT
+                u.id,
+                u.username,
+                u.bio,
+                u.avatar_path,
+                u.created_at,
+                (SELECT COUNT(*)::int FROM follows
+                 WHERE following_id = u.id) AS followers_count,
+                (SELECT COUNT(*)::int FROM follows
+                 WHERE follower_id = u.id) AS following_count,
+                EXISTS (
+                    SELECT 1 FROM follows
+                    WHERE follower_id = $2 AND following_id = u.id
+                ) AS is_following,
+                EXISTS (
+                    SELECT 1 FROM follows
+                    WHERE follower_id = u.id AND following_id = $2
+                ) AS follows_you,
+                (
+                    SELECT CASE
+                        WHEN f.status = 'accepted' THEN 'friends'
+                        WHEN f.requester_id = $2 THEN 'request-sent'
+                        ELSE 'request-received'
+                    END
+                    FROM friendships AS f
+                    WHERE (f.requester_id = $2 AND f.receiver_id = u.id)
+                       OR (f.requester_id = u.id AND f.receiver_id = $2)
+                    LIMIT 1
+                ) AS friendship_status
+             FROM users AS u
+             WHERE u.id = $1`,
+            [id, req.user.userId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "User not found",
+            });
+        }
+
+        const { avatar_path, ...user } = result.rows[0];
+
+        res.json({
+            ...user,
+            avatar_url: getAvatarUrl(avatar_path),
+            friendship_status: user.friendship_status || "none",
+            is_me: user.id === req.user.userId,
+        });
+    } catch (error) {
+        console.error("GET /users/:id failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to load this profile",
+        });
+    }
+});
+
+async function countFollowers(userId) {
+    const result = await pool.query(
+        "SELECT COUNT(*)::int AS count FROM follows WHERE following_id = $1",
+        [userId]
+    );
+
+    return result.rows[0].count;
+}
+
+app.post("/users/:id/follow", verifySupabaseSession, async (req, res) => {
+    const id = req.params.id;
+
+    if (!isUuid(id)) {
+        return res.status(400).json({
+            error: "Invalid user ID",
+        });
+    }
+
+    if (id === req.user.userId) {
+        return res.status(400).json({
+            error: "You cannot follow yourself",
+        });
+    }
+
+    try {
+        // Following twice is harmless: the second insert does nothing.
+        await pool.query(
+            `INSERT INTO follows (follower_id, following_id)
+             VALUES ($1, $2)
+             ON CONFLICT DO NOTHING`,
+            [req.user.userId, id]
+        );
+
+        res.status(201).json({
+            is_following: true,
+            followers_count: await countFollowers(id),
+        });
+    } catch (error) {
+        if (error.code === "23503") {
+            return res.status(404).json({
+                error: "User not found",
+            });
+        }
+
+        console.error("POST /users/:id/follow failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to follow this user",
+        });
+    }
+});
+
+app.delete("/users/:id/follow", verifySupabaseSession, async (req, res) => {
+    const id = req.params.id;
+
+    if (!isUuid(id)) {
+        return res.status(400).json({
+            error: "Invalid user ID",
+        });
+    }
+
+    try {
+        await pool.query(
+            `DELETE FROM follows
+             WHERE follower_id = $1 AND following_id = $2`,
+            [req.user.userId, id]
+        );
+
+        res.json({
+            is_following: false,
+            followers_count: await countFollowers(id),
+        });
+    } catch (error) {
+        console.error("DELETE /users/:id/follow failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to unfollow this user",
         });
     }
 });
