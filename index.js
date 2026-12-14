@@ -708,8 +708,43 @@ app.post("/posts", verifySupabaseSession, async (req, res) => {
 });
 
 
+const POSTS_PAGE_SIZE = 20;
+const POSTS_MAX_PAGE_SIZE = 50;
+
 app.get("/posts", verifySupabaseSession, async (req, res) => {
+    const limit =
+        req.query.limit === undefined
+            ? POSTS_PAGE_SIZE
+            : parsePositiveInteger(req.query.limit, POSTS_MAX_PAGE_SIZE);
+
+    if (!limit) {
+        return res.status(400).json({
+            error: `Limit must be a whole number from 1 to ${POSTS_MAX_PAGE_SIZE}`,
+        });
+    }
+
+    const cursor =
+        req.query.cursor === undefined
+            ? null
+            : parsePositiveInteger(req.query.cursor);
+
+    if (req.query.cursor !== undefined && !cursor) {
+        return res.status(400).json({
+            error: "Invalid cursor",
+        });
+    }
+
+    const author =
+        req.query.author === undefined ? null : req.query.author;
+
+    if (author !== null && !isUuid(author)) {
+        return res.status(400).json({
+            error: "Invalid author ID",
+        });
+    }
+
     try {
+        // Ask for one extra row: if it comes back, there is another page.
         const result = await pool.query(
             `SELECT posts.*, users.username AS author
        FROM posts
@@ -724,28 +759,164 @@ app.get("/posts", verifySupabaseSession, async (req, res) => {
            (f.receiver_id = $1 AND f.requester_id = posts.author_id)
          )
 
-       WHERE posts.visibility = 'public'
-          OR posts.author_id = $1
-          OR (
-            posts.visibility = 'friends-only'
-            AND f.id IS NOT NULL
+       WHERE (
+            posts.visibility = 'public'
+            OR posts.author_id = $1
+            OR (
+              posts.visibility = 'friends-only'
+              AND f.id IS NOT NULL
+            )
+          )
+          AND ($2::uuid IS NULL OR posts.author_id = $2)
+          AND (
+            $3::integer IS NULL
+            OR (posts.created_at, posts.id) < (
+              SELECT cursor_post.created_at, cursor_post.id
+              FROM posts AS cursor_post
+              WHERE cursor_post.id = $3
+            )
           )
 
        GROUP BY posts.id, users.username
-       ORDER BY posts.created_at DESC, posts.id DESC`,
-            [req.user.userId]
+       ORDER BY posts.created_at DESC, posts.id DESC
+       LIMIT $4`,
+            [req.user.userId, author, cursor, limit + 1]
         );
 
-        const posts = await addSignedImageUrls(
-            result.rows
-        );
+        const hasMore = result.rows.length > limit;
+        const pageRows = result.rows.slice(0, limit);
+        const posts = await addSignedImageUrls(pageRows);
 
-        res.json(posts);
+        res.json({
+            posts,
+            has_more: hasMore,
+            next_cursor: hasMore ? pageRows[pageRows.length - 1].id : null,
+        });
     } catch (error) {
         console.error("GET /posts failed:", error.message);
 
         res.status(500).json({
             error: "Unable to load posts",
+        });
+    }
+});
+
+app.patch("/posts/:id", verifySupabaseSession, async (req, res) => {
+    const id = parsePositiveInteger(req.params.id);
+
+    if (!id) {
+        return res.status(400).json({
+            error: "Invalid post ID",
+        });
+    }
+
+    const { content, visibility } = req.body || {};
+
+    if (content === undefined && visibility === undefined) {
+        return res.status(400).json({
+            error: "Provide content or visibility to update",
+        });
+    }
+
+    if (
+        content !== undefined &&
+        (typeof content !== "string" || !content.trim())
+    ) {
+        return res.status(400).json({
+            error: "Post content cannot be empty",
+        });
+    }
+
+    if (
+        visibility !== undefined &&
+        visibility !== "public" &&
+        visibility !== "friends-only"
+    ) {
+        return res.status(400).json({
+            error: "Visibility must be public or friends-only",
+        });
+    }
+
+    try {
+        // author_id in the WHERE means you can only change your own post.
+        const result = await pool.query(
+            `UPDATE posts
+       SET content = COALESCE($1, content),
+           visibility = COALESCE($2, visibility)
+       WHERE id = $3 AND author_id = $4
+       RETURNING id, content, visibility`,
+            [
+                content === undefined ? null : content.trim(),
+                visibility === undefined ? null : visibility,
+                id,
+                req.user.userId,
+            ]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Post not found",
+            });
+        }
+
+        res.json(result.rows[0]);
+    } catch (error) {
+        console.error("PATCH /posts failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to update post",
+        });
+    }
+});
+
+app.delete("/posts/:id", verifySupabaseSession, async (req, res) => {
+    const id = parsePositiveInteger(req.params.id);
+
+    if (!id) {
+        return res.status(400).json({
+            error: "Invalid post ID",
+        });
+    }
+
+    try {
+        const result = await pool.query(
+            `DELETE FROM posts
+       WHERE id = $1 AND author_id = $2
+       RETURNING id, image_path`,
+            [id, req.user.userId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Post not found",
+            });
+        }
+
+        const imagePath = result.rows[0].image_path;
+
+        if (imagePath) {
+            const { error: storageError } = await supabaseAdmin.storage
+                .from("post-images")
+                .remove([imagePath]);
+
+            // The post is already gone, so a leftover image is only logged.
+            if (storageError) {
+                console.error(
+                    "Unable to delete post image:",
+                    storageError.message
+                );
+            }
+        }
+
+        res.json({
+            message: "Post deleted successfully",
+            id: result.rows[0].id,
+        });
+    } catch (error) {
+        console.error("DELETE /posts failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to delete post",
         });
     }
 });

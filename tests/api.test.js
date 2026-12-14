@@ -215,8 +215,142 @@ describe("posts", () => {
         const response = await authenticated(request(app).get("/posts"));
 
         expect(response.status).toBe(200);
-        expect(response.body).toEqual(posts);
-        expect(mockQuery.mock.calls[0][1]).toEqual([USER_ID]);
+        expect(response.body).toEqual({
+            posts,
+            has_more: false,
+            next_cursor: null,
+        });
+        // userId, author filter, cursor, page size + 1 extra row
+        expect(mockQuery.mock.calls[0][1]).toEqual([USER_ID, null, null, 21]);
+    });
+
+    test("returns one page and a cursor when more posts exist", async () => {
+        const rows = [12, 11, 10].map((id) => ({
+            id,
+            author_id: USER_ID,
+            content: `Post ${id}`,
+            image_path: null,
+        }));
+        mockQuery.mockResolvedValueOnce({ rows });
+
+        const response = await authenticated(
+            request(app).get("/posts?limit=2&cursor=13")
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body.posts.map((post) => post.id)).toEqual([12, 11]);
+        expect(response.body.has_more).toBe(true);
+        expect(response.body.next_cursor).toBe(11);
+        expect(mockQuery.mock.calls[0][1]).toEqual([USER_ID, null, 13, 3]);
+    });
+
+    test("filters posts by author", async () => {
+        mockQuery.mockResolvedValueOnce({ rows: [] });
+
+        const response = await authenticated(
+            request(app).get(`/posts?author=${OTHER_USER_ID}`)
+        );
+
+        expect(response.status).toBe(200);
+        expect(mockQuery.mock.calls[0][1]).toEqual([
+            USER_ID,
+            OTHER_USER_ID,
+            null,
+            21,
+        ]);
+    });
+
+    test.each([
+        ["limit=0", "Limit must be a whole number from 1 to 50"],
+        ["limit=51", "Limit must be a whole number from 1 to 50"],
+        ["cursor=abc", "Invalid cursor"],
+        ["author=not-a-uuid", "Invalid author ID"],
+    ])("rejects a bad query: %s", async (query, error) => {
+        const response = await authenticated(
+            request(app).get(`/posts?${query}`)
+        );
+
+        expect(response.status).toBe(400);
+        expect(response.body).toEqual({ error });
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("updates a post owned by the signed-in user", async () => {
+        const updated = {
+            id: 3,
+            content: "Edited caption",
+            visibility: "public",
+        };
+        mockQuery.mockResolvedValueOnce({ rows: [updated] });
+
+        const response = await authenticated(
+            request(app).patch("/posts/3")
+        ).send({ content: "  Edited caption  " });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual(updated);
+        expect(mockQuery.mock.calls[0][1]).toEqual([
+            "Edited caption",
+            null,
+            3,
+            USER_ID,
+        ]);
+    });
+
+    test("rejects an empty post edit", async () => {
+        const response = await authenticated(
+            request(app).patch("/posts/3")
+        ).send({ content: "   " });
+
+        expect(response.status).toBe(400);
+        expect(response.body).toEqual({
+            error: "Post content cannot be empty",
+        });
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("returns 404 when editing a post not owned by the user", async () => {
+        mockQuery.mockResolvedValueOnce({ rows: [] });
+
+        const response = await authenticated(
+            request(app).patch("/posts/99")
+        ).send({ visibility: "friends-only" });
+
+        expect(response.status).toBe(404);
+        expect(response.body).toEqual({ error: "Post not found" });
+    });
+
+    test("deletes a post and its image", async () => {
+        const mockRemove = jest.fn().mockResolvedValue({ error: null });
+        mockStorageFrom.mockReturnValue({ remove: mockRemove });
+        mockQuery.mockResolvedValueOnce({
+            rows: [{ id: 3, image_path: `${USER_ID}/photo.jpg` }],
+        });
+
+        const response = await authenticated(
+            request(app).delete("/posts/3")
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({
+            message: "Post deleted successfully",
+            id: 3,
+        });
+        expect(mockQuery.mock.calls[0][1]).toEqual([3, USER_ID]);
+        expect(mockStorageFrom).toHaveBeenCalledWith("post-images");
+        expect(mockRemove).toHaveBeenCalledWith([`${USER_ID}/photo.jpg`]);
+    });
+
+    test("returns 404 when deleting a post not owned by the user", async () => {
+        mockQuery.mockResolvedValueOnce({ rows: [] });
+
+        const response = await authenticated(
+            request(app).delete("/posts/99")
+        );
+
+        expect(response.status).toBe(404);
+        expect(response.body).toEqual({ error: "Post not found" });
+        expect(mockStorageFrom).not.toHaveBeenCalled();
     });
 });
 
