@@ -2098,6 +2098,538 @@ app.get(
     }
 );
 
+// ---------- Routines: shareable workout plans ----------
+
+const ROUTINE_MAX_EXERCISES = 20;
+const ROUTINES_PAGE_SIZE = 20;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Columns shared by every list of routines.
+const ROUTINE_LIST_SELECT = `
+    SELECT
+        r.id,
+        r.title,
+        r.description,
+        r.visibility,
+        r.author_id,
+        u.username AS author,
+        u.avatar_path AS author_avatar_path,
+        r.copy_count,
+        r.copied_from_id,
+        r.created_at,
+        (SELECT COUNT(*)::int FROM routine_exercises AS e
+         WHERE e.routine_id = r.id) AS exercise_count,
+        (SELECT COALESCE(ARRAY_AGG(DISTINCT e.body_part), '{}')
+         FROM routine_exercises AS e
+         WHERE e.routine_id = r.id) AS body_parts
+    FROM routines AS r
+    JOIN users AS u ON u.id = r.author_id`;
+
+function toRoutine({ author_avatar_path, ...routine }, userId) {
+    return {
+        ...routine,
+        author_avatar_url: getAvatarUrl(author_avatar_path),
+        is_mine: routine.author_id === userId,
+    };
+}
+
+// Checks the body of POST and PATCH /routines.
+// Returns { error } or { value } with cleaned-up fields.
+function validateRoutine(body) {
+    const { title, description = "", visibility = "public", exercises } =
+        body || {};
+
+    if (
+        typeof title !== "string" ||
+        !title.trim() ||
+        title.trim().length > 80
+    ) {
+        return { error: "Title must be 1 to 80 characters" };
+    }
+
+    if (typeof description !== "string" || description.trim().length > 500) {
+        return { error: "Description must be at most 500 characters" };
+    }
+
+    if (!["public", "private"].includes(visibility)) {
+        return { error: "Visibility must be public or private" };
+    }
+
+    if (
+        !Array.isArray(exercises) ||
+        exercises.length === 0 ||
+        exercises.length > ROUTINE_MAX_EXERCISES
+    ) {
+        return {
+            error: `Add 1 to ${ROUTINE_MAX_EXERCISES} exercises`,
+        };
+    }
+
+    const cleaned = [];
+
+    for (const [index, exercise] of exercises.entries()) {
+        const row = `Exercise ${index + 1}`;
+        const { body_part, exercise_name, sets, reps, weight = 0 } =
+            exercise || {};
+
+        if (!workoutBodyParts.includes(body_part)) {
+            return { error: `${row}: choose a valid body part` };
+        }
+
+        if (typeof exercise_name !== "string" || !exercise_name.trim()) {
+            return { error: `${row}: name is required` };
+        }
+
+        if (!Number.isInteger(sets) || sets <= 0) {
+            return { error: `${row}: sets must be a positive integer` };
+        }
+
+        if (!Number.isInteger(reps) || reps <= 0) {
+            return { error: `${row}: reps must be a positive integer` };
+        }
+
+        if (typeof weight !== "number" || weight < 0 || weight > 99999.99) {
+            return {
+                error: `${row}: weight must be between 0 and 99999.99`,
+            };
+        }
+
+        cleaned.push({
+            body_part,
+            exercise_name: exercise_name.trim(),
+            sets,
+            reps,
+            weight,
+        });
+    }
+
+    return {
+        value: {
+            title: title.trim(),
+            description: description.trim(),
+            visibility,
+            exercises: cleaned,
+        },
+    };
+}
+
+// Inserts the exercises from a JSON array, keeping their order.
+const INSERT_ROUTINE_EXERCISES = `
+    INSERT INTO routine_exercises
+        (routine_id, position, body_part, exercise_name, sets, reps, weight)
+    SELECT
+        saved.id,
+        item.ord - 1,
+        item.value->>'body_part',
+        item.value->>'exercise_name',
+        (item.value->>'sets')::int,
+        (item.value->>'reps')::int,
+        (item.value->>'weight')::numeric
+    FROM saved,
+         JSONB_ARRAY_ELEMENTS($EXERCISES::jsonb)
+            WITH ORDINALITY AS item(value, ord)`;
+
+// Your routines, or another user's public routines with ?author=<id>.
+app.get("/routines", verifySupabaseSession, async (req, res) => {
+    const userId = req.user.userId;
+    const author = req.query.author || userId;
+
+    if (!isUuid(author)) {
+        return res.status(400).json({
+            error: "Invalid author ID",
+        });
+    }
+
+    try {
+        const result = await pool.query(
+            `${ROUTINE_LIST_SELECT}
+             WHERE r.author_id = $1
+               AND (r.author_id = $2 OR r.visibility = 'public')
+             ORDER BY r.created_at DESC, r.id DESC
+             LIMIT 100`,
+            [author, userId]
+        );
+
+        res.json({
+            routines: result.rows.map((row) => toRoutine(row, userId)),
+        });
+    } catch (error) {
+        console.error("GET /routines failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to load routines",
+        });
+    }
+});
+
+// Public routines from other people, newest first, 20 per page.
+app.get("/routines/discover", verifySupabaseSession, async (req, res) => {
+    const userId = req.user.userId;
+    let cursor = null;
+
+    if (req.query.cursor !== undefined) {
+        cursor = parsePositiveInteger(req.query.cursor);
+
+        if (!cursor) {
+            return res.status(400).json({
+                error: "Invalid cursor",
+            });
+        }
+    }
+
+    try {
+        const result = await pool.query(
+            `${ROUTINE_LIST_SELECT}
+             WHERE r.visibility = 'public'
+               AND r.author_id <> $1
+               AND ($2::int IS NULL OR r.id < $2)
+             ORDER BY r.id DESC
+             LIMIT $3`,
+            [userId, cursor, ROUTINES_PAGE_SIZE + 1]
+        );
+
+        const hasMore = result.rows.length > ROUTINES_PAGE_SIZE;
+        const routines = result.rows
+            .slice(0, ROUTINES_PAGE_SIZE)
+            .map((row) => toRoutine(row, userId));
+
+        res.json({
+            routines,
+            has_more: hasMore,
+            next_cursor: hasMore ? routines[routines.length - 1].id : null,
+        });
+    } catch (error) {
+        console.error("GET /routines/discover failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to load routines",
+        });
+    }
+});
+
+app.get("/routines/:id", verifySupabaseSession, async (req, res) => {
+    const id = parsePositiveInteger(req.params.id);
+    const userId = req.user.userId;
+
+    if (!id) {
+        return res.status(400).json({
+            error: "Invalid routine ID",
+        });
+    }
+
+    try {
+        // A private routine is only visible to its author.
+        const result = await pool.query(
+            `${ROUTINE_LIST_SELECT}
+             WHERE r.id = $1
+               AND (r.author_id = $2 OR r.visibility = 'public')`,
+            [id, userId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Routine not found",
+            });
+        }
+
+        const routine = toRoutine(result.rows[0], userId);
+
+        const [exercises, source] = await Promise.all([
+            pool.query(
+                `SELECT id, position, body_part, exercise_name, sets, reps,
+                        weight::float8 AS weight
+                 FROM routine_exercises
+                 WHERE routine_id = $1
+                 ORDER BY position`,
+                [id]
+            ),
+            routine.copied_from_id
+                ? pool.query(
+                      `SELECT r.id, r.title, u.username AS author
+                       FROM routines AS r
+                       JOIN users AS u ON u.id = r.author_id
+                       WHERE r.id = $1
+                         AND (r.author_id = $2 OR r.visibility = 'public')`,
+                      [routine.copied_from_id, userId]
+                  )
+                : Promise.resolve({ rows: [] }),
+        ]);
+
+        res.json({
+            ...routine,
+            copied_from: source.rows[0] || null,
+            exercises: exercises.rows,
+        });
+    } catch (error) {
+        console.error("GET /routines/:id failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to load this routine",
+        });
+    }
+});
+
+app.post("/routines", verifySupabaseSession, async (req, res) => {
+    const { error, value } = validateRoutine(req.body);
+
+    if (error) {
+        return res.status(400).json({ error });
+    }
+
+    try {
+        // One statement, so the routine and its exercises are saved together.
+        const result = await pool.query(
+            `WITH saved AS (
+                INSERT INTO routines (author_id, title, description, visibility)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id
+             ),
+             added AS (${INSERT_ROUTINE_EXERCISES.replace("$EXERCISES", "$5")})
+             SELECT id FROM saved`,
+            [
+                req.user.userId,
+                value.title,
+                value.description,
+                value.visibility,
+                JSON.stringify(value.exercises),
+            ]
+        );
+
+        res.status(201).json({ id: result.rows[0].id });
+    } catch (requestError) {
+        console.error("POST /routines failed:", requestError.message);
+
+        res.status(500).json({
+            error: "Unable to save this routine",
+        });
+    }
+});
+
+// Replaces the title, settings and the whole exercise list.
+app.patch("/routines/:id", verifySupabaseSession, async (req, res) => {
+    const id = parsePositiveInteger(req.params.id);
+
+    if (!id) {
+        return res.status(400).json({
+            error: "Invalid routine ID",
+        });
+    }
+
+    const { error, value } = validateRoutine(req.body);
+
+    if (error) {
+        return res.status(400).json({ error });
+    }
+
+    try {
+        const result = await pool.query(
+            `WITH saved AS (
+                UPDATE routines
+                SET title = $3, description = $4, visibility = $5,
+                    updated_at = NOW()
+                WHERE id = $1 AND author_id = $2
+                RETURNING id
+             ),
+             removed AS (
+                DELETE FROM routine_exercises
+                WHERE routine_id IN (SELECT id FROM saved)
+             ),
+             added AS (${INSERT_ROUTINE_EXERCISES.replace("$EXERCISES", "$6")})
+             SELECT id FROM saved`,
+            [
+                id,
+                req.user.userId,
+                value.title,
+                value.description,
+                value.visibility,
+                JSON.stringify(value.exercises),
+            ]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Routine not found",
+            });
+        }
+
+        res.json({ id });
+    } catch (requestError) {
+        console.error("PATCH /routines/:id failed:", requestError.message);
+
+        res.status(500).json({
+            error: "Unable to update this routine",
+        });
+    }
+});
+
+app.delete("/routines/:id", verifySupabaseSession, async (req, res) => {
+    const id = parsePositiveInteger(req.params.id);
+
+    if (!id) {
+        return res.status(400).json({
+            error: "Invalid routine ID",
+        });
+    }
+
+    try {
+        const result = await pool.query(
+            `DELETE FROM routines
+             WHERE id = $1 AND author_id = $2
+             RETURNING id`,
+            [id, req.user.userId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Routine not found",
+            });
+        }
+
+        res.json({ id });
+    } catch (error) {
+        console.error("DELETE /routines/:id failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to delete this routine",
+        });
+    }
+});
+
+// Copies someone else's public routine into your own (private) routines.
+app.post("/routines/:id/copy", verifySupabaseSession, async (req, res) => {
+    const id = parsePositiveInteger(req.params.id);
+    const userId = req.user.userId;
+
+    if (!id) {
+        return res.status(400).json({
+            error: "Invalid routine ID",
+        });
+    }
+
+    try {
+        const source = await pool.query(
+            "SELECT author_id, visibility FROM routines WHERE id = $1",
+            [id]
+        );
+        const original = source.rows[0];
+
+        if (
+            !original ||
+            (original.visibility !== "public" && original.author_id !== userId)
+        ) {
+            return res.status(404).json({
+                error: "Routine not found",
+            });
+        }
+
+        if (original.author_id === userId) {
+            return res.status(400).json({
+                error: "This routine is already yours",
+            });
+        }
+
+        const result = await pool.query(
+            `WITH saved AS (
+                INSERT INTO routines
+                    (author_id, title, description, visibility, copied_from_id)
+                SELECT $2, title, description, 'private', id
+                FROM routines
+                WHERE id = $1 AND visibility = 'public'
+                RETURNING id
+             ),
+             added AS (
+                INSERT INTO routine_exercises
+                    (routine_id, position, body_part, exercise_name,
+                     sets, reps, weight)
+                SELECT saved.id, e.position, e.body_part, e.exercise_name,
+                       e.sets, e.reps, e.weight
+                FROM saved, routine_exercises AS e
+                WHERE e.routine_id = $1
+             ),
+             counted AS (
+                UPDATE routines
+                SET copy_count = copy_count + 1
+                WHERE id = $1 AND EXISTS (SELECT 1 FROM saved)
+             )
+             SELECT id FROM saved`,
+            [id, userId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Routine not found",
+            });
+        }
+
+        res.status(201).json({ id: result.rows[0].id });
+    } catch (error) {
+        console.error("POST /routines/:id/copy failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to copy this routine",
+        });
+    }
+});
+
+// Logs every exercise in the routine as a workout on one day.
+app.post("/routines/:id/log", verifySupabaseSession, async (req, res) => {
+    const id = parsePositiveInteger(req.params.id);
+    const workoutDate = req.body?.workout_date;
+
+    if (!id) {
+        return res.status(400).json({
+            error: "Invalid routine ID",
+        });
+    }
+
+    // The browser sends its own date, so "today" matches the user's time zone.
+    if (
+        workoutDate !== undefined &&
+        (typeof workoutDate !== "string" || !DATE_RE.test(workoutDate))
+    ) {
+        return res.status(400).json({
+            error: "Workout date must look like 2026-12-31",
+        });
+    }
+
+    try {
+        const result = await pool.query(
+            `INSERT INTO workouts
+                (user_id, workout_date, body_part, exercise_name,
+                 sets, reps, weight)
+             SELECT $2, COALESCE($3::date, CURRENT_DATE), e.body_part,
+                    e.exercise_name, e.sets, e.reps, e.weight
+             FROM routine_exercises AS e
+             JOIN routines AS r ON r.id = e.routine_id
+             WHERE r.id = $1
+               AND (r.author_id = $2 OR r.visibility = 'public')
+             ORDER BY e.position
+             RETURNING id`,
+            [id, req.user.userId, workoutDate || null]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Routine not found",
+            });
+        }
+
+        res.status(201).json({ logged: result.rows.length });
+    } catch (error) {
+        if (error.code === "22008" || error.code === "22007") {
+            return res.status(400).json({
+                error: "Workout date is not a real date",
+            });
+        }
+
+        console.error("POST /routines/:id/log failed:", error.message);
+
+        res.status(500).json({
+            error: "Unable to log this routine",
+        });
+    }
+});
+
 const PORT = process.env.PORT || 3000;
 
 if (require.main === module) {

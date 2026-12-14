@@ -897,3 +897,272 @@ describe("food searches", () => {
         });
     });
 });
+
+describe("routines", () => {
+    const routineBody = {
+        title: "Push Day",
+        description: "Chest and shoulders",
+        visibility: "public",
+        exercises: [
+            {
+                body_part: "chest",
+                exercise_name: " Bench Press ",
+                sets: 4,
+                reps: 8,
+                weight: 60,
+            },
+            {
+                body_part: "shoulder",
+                exercise_name: "Shoulder Press",
+                sets: 3,
+                reps: 10,
+            },
+        ],
+    };
+
+    const listRow = {
+        id: 5,
+        title: "Push Day",
+        description: "",
+        visibility: "public",
+        author_id: OTHER_USER_ID,
+        author: "mika",
+        author_avatar_path: null,
+        copy_count: 2,
+        copied_from_id: null,
+        created_at: "2026-12-01T00:00:00.000Z",
+        exercise_count: 2,
+        body_parts: ["chest", "shoulder"],
+    };
+
+    test("creates a routine with its exercises in one query", async () => {
+        mockQuery.mockResolvedValueOnce({ rows: [{ id: 9 }] });
+
+        const response = await authenticated(
+            request(app).post("/routines").send(routineBody)
+        );
+
+        expect(response.status).toBe(201);
+        expect(response.body).toEqual({ id: 9 });
+
+        const [sql, values] = mockQuery.mock.calls[0];
+        expect(sql).toContain("INSERT INTO routine_exercises");
+        expect(values.slice(0, 4)).toEqual([
+            USER_ID,
+            "Push Day",
+            "Chest and shoulders",
+            "public",
+        ]);
+        expect(JSON.parse(values[4])).toEqual([
+            {
+                body_part: "chest",
+                exercise_name: "Bench Press",
+                sets: 4,
+                reps: 8,
+                weight: 60,
+            },
+            {
+                body_part: "shoulder",
+                exercise_name: "Shoulder Press",
+                sets: 3,
+                reps: 10,
+                weight: 0,
+            },
+        ]);
+    });
+
+    test.each([
+        [{ ...routineBody, title: "  " }, "Title must be 1 to 80 characters"],
+        [{ ...routineBody, visibility: "friends" }, "Visibility must be public or private"],
+        [{ ...routineBody, exercises: [] }, "Add 1 to 20 exercises"],
+        [
+            {
+                ...routineBody,
+                exercises: [{ ...routineBody.exercises[0], sets: 0 }],
+            },
+            "Exercise 1: sets must be a positive integer",
+        ],
+        [
+            {
+                ...routineBody,
+                exercises: [
+                    routineBody.exercises[0],
+                    { ...routineBody.exercises[1], body_part: "neck" },
+                ],
+            },
+            "Exercise 2: choose a valid body part",
+        ],
+    ])("rejects an invalid routine", async (body, message) => {
+        const response = await authenticated(
+            request(app).post("/routines").send(body)
+        );
+
+        expect(response.status).toBe(400);
+        expect(response.body.error).toBe(message);
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("lists another user's public routines", async () => {
+        mockQuery.mockResolvedValueOnce({ rows: [listRow] });
+
+        const response = await authenticated(
+            request(app).get("/routines").query({ author: OTHER_USER_ID })
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body.routines[0]).toMatchObject({
+            id: 5,
+            author: "mika",
+            author_avatar_url: null,
+            is_mine: false,
+        });
+        expect(response.body.routines[0]).not.toHaveProperty(
+            "author_avatar_path"
+        );
+        expect(mockQuery.mock.calls[0][0]).toContain(
+            "r.visibility = 'public'"
+        );
+        expect(mockQuery.mock.calls[0][1]).toEqual([OTHER_USER_ID, USER_ID]);
+    });
+
+    test("pages through discover", async () => {
+        const rows = Array.from({ length: 21 }, (_, index) => ({
+            ...listRow,
+            id: 30 - index,
+        }));
+        mockQuery.mockResolvedValueOnce({ rows });
+
+        const response = await authenticated(
+            request(app).get("/routines/discover").query({ cursor: "31" })
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body.routines).toHaveLength(20);
+        expect(response.body.has_more).toBe(true);
+        expect(response.body.next_cursor).toBe(11);
+        expect(mockQuery.mock.calls[0][1]).toEqual([USER_ID, 31, 21]);
+    });
+
+    test("shows a routine with its exercises", async () => {
+        mockQuery
+            .mockResolvedValueOnce({
+                rows: [{ ...listRow, copied_from_id: 2 }],
+            })
+            .mockResolvedValueOnce({
+                rows: [
+                    {
+                        id: 1,
+                        position: 0,
+                        body_part: "chest",
+                        exercise_name: "Bench Press",
+                        sets: 4,
+                        reps: 8,
+                        weight: 60,
+                    },
+                ],
+            })
+            .mockResolvedValueOnce({
+                rows: [{ id: 2, title: "Original", author: "lee" }],
+            });
+
+        const response = await authenticated(request(app).get("/routines/5"));
+
+        expect(response.status).toBe(200);
+        expect(response.body.exercises).toHaveLength(1);
+        expect(response.body.copied_from).toEqual({
+            id: 2,
+            title: "Original",
+            author: "lee",
+        });
+    });
+
+    test("hides a private routine from other users", async () => {
+        mockQuery.mockResolvedValueOnce({ rows: [] });
+
+        const response = await authenticated(request(app).get("/routines/5"));
+
+        expect(response.status).toBe(404);
+        expect(mockQuery.mock.calls[0][1]).toEqual([5, USER_ID]);
+    });
+
+    test("only lets the author edit or delete", async () => {
+        mockQuery
+            .mockResolvedValueOnce({ rows: [] })
+            .mockResolvedValueOnce({ rows: [] });
+
+        const edit = await authenticated(
+            request(app).patch("/routines/5").send(routineBody)
+        );
+        const remove = await authenticated(
+            request(app).delete("/routines/5")
+        );
+
+        expect(edit.status).toBe(404);
+        expect(remove.status).toBe(404);
+        expect(mockQuery.mock.calls[0][1].slice(0, 2)).toEqual([5, USER_ID]);
+        expect(mockQuery.mock.calls[1][1]).toEqual([5, USER_ID]);
+    });
+
+    test("copies someone else's public routine", async () => {
+        mockQuery
+            .mockResolvedValueOnce({
+                rows: [{ author_id: OTHER_USER_ID, visibility: "public" }],
+            })
+            .mockResolvedValueOnce({ rows: [{ id: 12 }] });
+
+        const response = await authenticated(
+            request(app).post("/routines/5/copy")
+        );
+
+        expect(response.status).toBe(201);
+        expect(response.body).toEqual({ id: 12 });
+        expect(mockQuery.mock.calls[1][0]).toContain("'private'");
+        expect(mockQuery.mock.calls[1][1]).toEqual([5, USER_ID]);
+    });
+
+    test("does not copy your own or a private routine", async () => {
+        mockQuery
+            .mockResolvedValueOnce({
+                rows: [{ author_id: USER_ID, visibility: "public" }],
+            })
+            .mockResolvedValueOnce({
+                rows: [{ author_id: OTHER_USER_ID, visibility: "private" }],
+            });
+
+        const own = await authenticated(request(app).post("/routines/5/copy"));
+        const hidden = await authenticated(
+            request(app).post("/routines/6/copy")
+        );
+
+        expect(own.status).toBe(400);
+        expect(own.body.error).toBe("This routine is already yours");
+        expect(hidden.status).toBe(404);
+    });
+
+    test("logs a routine as workouts on the given day", async () => {
+        mockQuery.mockResolvedValueOnce({
+            rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
+        });
+
+        const response = await authenticated(
+            request(app)
+                .post("/routines/5/log")
+                .send({ workout_date: "2026-12-14" })
+        );
+
+        expect(response.status).toBe(201);
+        expect(response.body).toEqual({ logged: 3 });
+        expect(mockQuery.mock.calls[0][1]).toEqual([5, USER_ID, "2026-12-14"]);
+    });
+
+    test("rejects a badly formatted log date", async () => {
+        const response = await authenticated(
+            request(app)
+                .post("/routines/5/log")
+                .send({ workout_date: "14/12/2026" })
+        );
+
+        expect(response.status).toBe(400);
+        expect(mockQuery).not.toHaveBeenCalled();
+    });
+});
